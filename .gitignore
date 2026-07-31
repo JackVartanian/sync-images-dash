@@ -1,0 +1,20 @@
+# Credenciais - NUNCA subir
+.env
+
+# Imagens extraidas
+*.JPG
+*.jpg
+*.jpeg
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Logs
+*.log
+
+# Sistema
+desktop.ini
+.DS_Store
