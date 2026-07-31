@@ -44,14 +44,18 @@ CAPTA_PASS = os.getenv('CAPTA_DB_PASSWORD')
 # Supabase (Postgres) - string de conexao completa
 SUPABASE_URL = os.getenv('SUPABASE_DB_URL')
 
-# FTP
-FTP_HOST = os.getenv('FTP_HOST')
-FTP_USER = os.getenv('FTP_USERNAME')
-FTP_PASS = os.getenv('FTP_PASSWORD')
-# Pasta de destino das fotos no FTP (relativa a raiz da conta FTP).
-# A conta datasets@ tem raiz em wp-content/uploads/datasets, entao para chegar
-# em wp-content/uploads/fotos usamos '../fotos'.
-FTP_FOTOS_DIR = os.getenv('FTP_FOTOS_DIR', '../fotos')
+# FTP das fotos.
+# A conta 'datasets@' e chrootada na pasta datasets/ e NAO alcanca a pasta
+# fotos/. Por isso as fotos usam uma conta FTP propria (FTP_FOTOS_*), cuja raiz
+# deve dar acesso a pasta de fotos. Se as FTP_FOTOS_* nao forem preenchidas,
+# cai de volta nas credenciais principais (FTP_*).
+FTP_HOST = os.getenv('FTP_FOTOS_HOST') or os.getenv('FTP_HOST')
+FTP_USER = os.getenv('FTP_FOTOS_USERNAME') or os.getenv('FTP_USERNAME')
+FTP_PASS = os.getenv('FTP_FOTOS_PASSWORD') or os.getenv('FTP_PASSWORD')
+# Pasta de destino das fotos, relativa a raiz da conta FTP acima.
+# - se a conta ja nasce dentro de fotos/  -> use '.'
+# - se a conta nasce em uploads/          -> use 'fotos'
+FTP_FOTOS_DIR = os.getenv('FTP_FOTOS_DIR', 'fotos')
 
 # Pasta local temporaria onde as fotos sao salvas antes do upload
 LOCAL_FOTOS_DIR = os.getenv('LOCAL_FOTOS_DIR', 'fotos_temp')
@@ -161,15 +165,17 @@ def marcar_sem_imagem(skus):
 
 
 def enviar_e_limpar(skus, pasta):
-    """Sobe cada foto para o FTP e apaga o arquivo local em seguida."""
+    """Sobe cada foto para o FTP e apaga o arquivo local em seguida.
+    Retorna a lista de SKUs enviados com sucesso."""
     if not skus:
-        return 0
+        return []
 
     ftp = ftplib.FTP(FTP_HOST, FTP_USER, FTP_PASS)
     ftp.encoding = 'utf-8'
-    ftp.cwd(FTP_FOTOS_DIR)  # entra na pasta de fotos
+    if FTP_FOTOS_DIR and FTP_FOTOS_DIR != '.':
+        ftp.cwd(FTP_FOTOS_DIR)  # entra na pasta de fotos
 
-    enviadas = 0
+    enviadas = []
     try:
         for sku in skus:
             caminho = os.path.join(pasta, f'{sku}.JPG')
@@ -178,12 +184,30 @@ def enviar_e_limpar(skus, pasta):
             with open(caminho, 'rb') as f:
                 ftp.storbinary(f'STOR {sku}.JPG', f)
             os.remove(caminho)  # apaga local apos enviar
-            enviadas += 1
+            enviadas.append(sku)
             print(f'[ENVIADA + LIMPA] {sku}.JPG')
     finally:
         ftp.quit()
 
     return enviadas
+
+
+def marcar_com_imagem_dash(skus):
+    """Marca tem_imagem_dash = true para as fotos que subiram ao servidor."""
+    if not skus:
+        return
+    conn = conn_supabase()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE public.produtos
+            SET tem_imagem_dash = true
+            WHERE cod_prod = ANY(%s)
+        """, (skus,))
+        conn.commit()
+        print(f'{cur.rowcount} produto(s) marcados como tem_imagem_dash=true.')
+    finally:
+        conn.close()
 
 
 def main():
@@ -214,9 +238,12 @@ def main():
     print('-' * 55)
     enviadas = enviar_e_limpar(encontradas, LOCAL_FOTOS_DIR)
 
+    print('-' * 55)
+    marcar_com_imagem_dash(enviadas)
+
     print('=' * 55)
     print(f'Fila: {len(skus)} | Baixadas do Capta: {len(encontradas)} | '
-          f'Enviadas ao FTP: {enviadas} | Sem imagem no Capta: {len(sem_imagem)}')
+          f'Enviadas ao FTP: {len(enviadas)} | Sem imagem no Capta: {len(sem_imagem)}')
     print('=' * 55)
 
 
