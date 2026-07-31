@@ -1,277 +1,208 @@
 # -*- coding: utf-8 -*-
 """
-Extrai as fotos (figjpgs) salvas no banco do ERP para a pasta
-'novas_fotos_capta_dash' na Area de Trabalho.
+Sincroniza as fotos dos produtos: busca no Supabase os produtos que ainda estao
+sem foto no dash, extrai a imagem do ERP Capta, sobe para o servidor (FTP) na
+pasta wp-content/uploads/fotos e limpa os arquivos locais no final.
 
-Como usar:
-    1. Edite a lista SKUS abaixo com os codigos desejados
-    2. Rode no terminal (dentro da pasta Capta_etl):
-        py salva_foto.py
+Fluxo:
+    1. Consulta o Supabase os produtos com:
+         tem_imagem_dash = false  (ainda nao tem foto publicada)
+         ignorar_imagem  = false  (nao foi marcado para ignorar)
+         tem_imagem_capta = true  (em tese existe imagem no Capta)
+    2. Para cada SKU, busca a imagem (figjpgs) no Capta e salva na pasta local.
+    3. Os SKUs que NAO tem imagem no Capta -> marca tem_imagem_capta = false
+       no Supabase (assim nao sao mais tentados nas proximas rodadas).
+    4. Sobe as fotos encontradas para o FTP (pasta fotos) como <SKU>.JPG.
+    5. Apaga os arquivos locais que foram enviados.
 
-Cada foto e salva como <SKU>.JPG (mesmo padrao usado nas URLs do dash).
+Uso:
+    python salva_foto.py            -> processa a fila normal (query do Supabase)
+    python salva_foto.py CL04835    -> processa apenas 1 SKU (para teste)
+
+A pasta local de fotos e criada automaticamente se nao existir.
 """
 
+import ftplib
 import os
+import sys
 
+import psycopg2
 import pymssql
-
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# ============================================================
-# EDITE AQUI: lista de SKUs para baixar as fotos
-SKUS = [
-    'BR04189T', 'BR07027', 'BR07028', 'AN03276', 'BR05877T', 'AN0783', 'CL04723', 'BR06848',
-    'BR06849T', 'AN0782', 'CL04796', 'AN01693', 'AN0742', 'AN0743', 'CL00024', 'CL00025',
-    'CL00026', 'CL00027', 'CL00028', 'CL00172', 'CL04510', 'AN03531', 'AN03651', 'AN03652',
-    'AN03679', 'AN03684', 'AN03688', 'BR06675T', 'BR06943T', 'AC00061', 'CL04502', 'PU01805',
-    'PU01832T', 'AN03082', 'AN03097', 'AN03124', 'AN03139', 'AN03158', 'AN03160', 'AN03171',
-    'AN03195', 'AN03372', 'BR05479T', 'BR05509T', 'BR05513T', 'BR05515T', 'BR05518T', 'BR05520T',
-    'BR05529T', 'BR05533T', 'BR05538T', 'BR05540T', 'BR05553T', 'BR05554T', 'BR06888T', 'BR07062',
-    'CL04818', 'CO01304', 'BR05596T', 'BR05675T', 'BR05918T', 'PI01505', 'PI01518', 'PI01869',
-    'PI01890', 'AN01039', 'AN01063', 'AN01201', 'AN01202', 'AN03645', 'CO00010', 'BR06652T',
-    'CL00194', 'CL00293', 'CL03651', 'CL04037', 'CL04048', 'CL04074', 'CL04639', 'CL04640',
-    'CL04641', 'CL04644', 'CL04728', 'CL04754', 'CL04763', 'CL04769', 'CL04774', 'CL04801',
-    'CL04829', 'AL00012', 'AL00013', 'AL0007', 'AL0025C', 'AL0026B', 'AL0027', 'AL0028',
-    'AL0030', 'AL0031', 'AL0032', 'AL0034', 'AL0035', 'AL0038', 'AL0043', 'AL0068',
-    'AL0071', 'AL0072', 'AL0098', 'AL0100', 'AL0106', 'AL0107', 'AL0114', 'AL0124',
-    'AL0125', 'AL0134', 'AL0135', 'AL0138', 'AL0139', 'AL0140', 'AL0141', 'AL0144',
-    'AL0145', 'AL0146', 'AL0147', 'AL0151', 'AL0152', 'AL0153', 'AL02759', 'AL02761',
-    'AL02778', 'AL02779', 'AL02780', 'AL02781', 'AL02782', 'AL02783', 'BR01566', 'BR01569',
-    'BR01606', 'BR01834', 'BR01928', 'BR02138T', 'BR02139T', 'BR05236T', 'BR05579T', 'BR05661T',
-    'BR05901T', 'BR06198T', 'BR06436T', 'BR06598T', 'BR06853T', 'BR06896', 'BR06925', 'BR1027',
-    'BR1028', 'BR1029', 'CL00020', 'CL00033', 'CL04646', 'CL04783', 'CL04823', 'CO0061',
-    'CO0028', 'CO0029', 'CO0030', 'CO0031', 'CO0032', 'CO0033', 'CO0040', 'CO01275',
-    'CO01276', 'CO01296', 'CO01301', 'CO01326', 'CO01335', 'CO01336', 'CO01340', 'CO01342',
-    'CO01344', 'CO0297', 'CO0532', 'CO0574', 'CO0663', 'CO0747', 'CO0748', 'CO0749',
-    'COLS531D', 'COLS614B', 'BR0781AH', 'PI01876', 'PI01877', 'PU01051', 'PU01057', 'PU01085T',
-    'PU01087T', 'PU01108T', 'PU01109T', 'PU01110T', 'PU01766T', 'PU02100T', 'PU02161T', 'PU02177',
-    'PU02178', 'PU02207', 'PU02209', 'PU02210', 'PU02211', 'PU02212', 'PU02215', 'AC00054',
-    'AC00057', 'AC00060', 'AC00062', 'AC00063', 'AL02785', 'AN03249', 'AN03499', 'AN03639',
-    'AN03641', 'BR06117T', 'BR06221T', 'BR06450T', 'BR06543T', 'BR06591T', 'BR06631T', 'BR06645T',
-    'BR06656T', 'BR06852T', 'BR06858T', 'BR06869', 'BR06870T', 'BR06871T', 'BR06884T', 'BR06891',
-    'BR06905', 'BR06926', 'BR07009', 'CL04303', 'CL04338', 'CL04493', 'CL04607', 'CL04642',
-    'CL04643', 'CL04662', 'CL04667', 'CL04684', 'CL04704', 'CL04709', 'CL04710', 'CL04715',
-    'CL04719', 'CL04727', 'CL04802', 'CL04809', 'CL04816', 'CO01307', 'CO01310', 'CO01311',
-    'CO01333', 'CO01337', 'CO01338', 'DV00106', 'PI01506', 'PI01512', 'PI01894', 'PI01895',
-    'CO01324', 'CO01325', 'PI01336', 'PI01339', 'PI01340', 'PI01378', 'PI01489', 'PI01508',
-    'PI01510', 'PI01519', 'PI01862', 'PI01863', 'PI01870', 'PI01871', 'PI01882', 'PI01892',
-    'PU01935', 'PU01995T', 'PU02099T', 'PU02102T', 'PU02115T', 'PU02142T', 'PU02162', 'CL00966',
-    'AM389D', 'AN01010', 'AN01013', 'AN0374A', 'AN0374L', 'AN0380A', 'BR01607', 'BR01612',
-    'CO0630', 'BR05701T', 'AN03169', 'AN03170', 'AN03193', 'AN03194', 'AN03287', 'AN03308',
-    'AN03317', 'AN03322', 'AN03325', 'AN03329', 'AN03382', 'AN03438', 'AN03439', 'AN03440',
-    'AN03455', 'AN03465', 'AN03471', 'AN03516', 'AN03534', 'AN03545', 'AN03547', 'AN03548',
-    'AN03549', 'AN03579', 'AN03587', 'AN03596', 'AN03597', 'AN03598', 'AN03599', 'AN03600',
-    'AN03601', 'AN03603', 'AN03606', 'AN03608', 'AN03612', 'AN03618', 'AN03621', 'AN03622',
-    'AN03623', 'AN03624', 'AN03637', 'AN03674', 'AN03685', 'AN03693', 'AN03694', 'AN03695',
-    'AN03696', 'BR05577T', 'BR05578T', 'BR05648T', 'BR05850T', 'BR05851T', 'BR05852T', 'BR05920T',
-    'BR06052T', 'BR06060T', 'BR06067T', 'BR06106T', 'BR06151T', 'BR06154T', 'BR06156T', 'BR06189T',
-    'BR06191T', 'BR06208T', 'BR06210T', 'BR06213T', 'BR06214T', 'BR06253T', 'BR06418T', 'BR06425T',
-    'BR06455T', 'BR06457T', 'BR06463T', 'BR06541T', 'BR06600T', 'BR06601T', 'BR06602T', 'BR06604T',
-    'BR06607T', 'BR06665T', 'BR06671T', 'BR06672T', 'BR06676T', 'BR06786T', 'BR06855T', 'BR06863T',
-    'BR06865T', 'BR06880T', 'BR07048', 'BR07049', 'BR07050', 'BR07054', 'BR07057', 'BR07060',
-    'CL03485', 'CL03488', 'CL04325', 'CL04449', 'CL04473', 'CL04526', 'CL04547', 'CL04573',
-    'CL04585', 'CL04647', 'CL04648', 'CL04649', 'CL04650', 'CL04694', 'CL04695', 'CL04700',
-    'CL04708', 'CL04712', 'CL04777', 'CL04797', 'CL04800', 'CL04812', 'CL04827', 'CL04828',
-    'CL04830', 'PI04540', 'CO01334', 'CS0221', 'PI01382', 'PI01316', 'PI01317', 'PI01322',
-    'PI01384', 'PI01385', 'PI01386', 'PI01425', 'PI01455', 'PI01470', 'PI01485', 'PI01491',
-    'PI01492', 'PI01493', 'PI01855', 'PI04541', 'PU01742T', 'PU01823', 'PU01882', 'PU01985T',
-    'PU02010T', 'PU02011T', 'PU02012T', 'PU02017T', 'PU02018T', 'PU02019T', 'PU02053T', 'PU02054T',
-    'PU02088T', 'PU02089T', 'PU02090T', 'PU02101T', 'PU02118T', 'PU02119T', 'PU02122T', 'PU02123T',
-    'PU02129T', 'PU02132T', 'PU02134T', 'PU02135T', 'PU02143', 'PU02156T', 'PU02157T', 'TO00004',
-    'TO00006', 'TO00009', 'TO00010', 'AN03659T', 'BR06526T', 'BR06590T', 'BR06643T', 'BR06669T',
-    'BR06670T', 'BR06986T', 'BR07075', 'BR07077', 'CO01339', 'CO01341', 'PI01490', 'PI01879',
-    'BR06468T', 'CL04349', 'BR05562T', 'PU02173', 'PU02175', 'AN0066', 'AN0070', 'AN01158',
-    'AN01159', 'AN01160', 'AN01193', 'AN01195', 'AN0150', 'AN0152', 'AN0153', 'AN02922',
-    'AN03049', 'AN03065', 'AN03083', 'AN03157', 'AN03219', 'AN03436', 'AN03494', 'AN03502',
-    'AN03552', 'AN03588', 'AN03590', 'AN03634', 'AN03644', 'AN03656', 'AN03658', 'AN03664T',
-    'AN03665T', 'AN03691', 'AN0460', 'AN0546', 'AN0734', 'AN0806', 'BR0023', 'BR0024',
-    'BR0025', 'BR0045', 'BR0046', 'BR0069', 'BR01568', 'BR01697', 'BR01706', 'BR01831',
-    'BR01838', 'BR01844', 'BR01846', 'BR01854', 'BR01855', 'BR01856', 'BR01865', 'BR01957T',
-    'BR01970T', 'BR01972T', 'BR0198', 'BR0210', 'BR02644T', 'BR02677T', 'BR0314C', 'BR0343',
-    'BR03973T', 'BR04898T', 'BR0552', 'BR0553', 'BR0554', 'BR0555', 'BR0556', 'BR05560T',
-    'BR05889T', 'BR05944', 'BR06035T', 'BR06119T', 'BR06274T', 'BR06294T', 'BR0633', 'BR06442T',
-    'BR06474T', 'BR06482T', 'BR06511T', 'BR06540T', 'BR06557T', 'BR06640T', 'BR06651T', 'BR06655T',
-    'BR06660T', 'BR06664T', 'BR06666T', 'BR06667T', 'BR06668T', 'BR06714T', 'BR0675', 'BR06847T',
-    'BR06874T', 'BR06904', 'BR06906', 'BR06908', 'BR06916', 'BR06921', 'BR06928', 'BR06930',
-    'BR06937', 'BR06958', 'BR06960', 'BR06961T', 'BR06962T', 'BR06970', 'BR06972', 'BR06974',
-    'BR06975', 'BR06978', 'BR06981', 'BR06993', 'BR06996', 'BR06999', 'BR07011', 'BR07023',
-    'BR07024', 'BR07035', 'BR07036', 'BR07037', 'BR07041', 'BR07044', 'BR07051', 'BR07055',
-    'BR07056', 'BR07058', 'BR07059', 'BR07061', 'BR07064', 'BR07066', 'BR07067', 'BR07069',
-    'BR07070', 'BR07071', 'BR07072', 'BR07073', 'BR07074', 'BR07076', 'BR0731', 'BR0732',
-    'BR0798', 'BR0808', 'BR0810', 'BR0811', 'BR0820', 'BR0827', 'BR0840', 'BR0883',
-    'BR1009', 'BR1025', 'BR1025A', 'BR1042', 'BR1061', 'BR1062', 'BR1070', 'BR1119',
-    'BR1151', 'BR1152', 'BR1163', 'BR1360', 'BR1366', 'BR1379', 'BR1389', 'BR1390',
-    'BR1455', 'CL00006', 'CL00174', 'CL00176', 'CL00177', 'CL00180', 'CL00183', 'CL00185',
-    'CL00204', 'CL00735', 'CL03862', 'CL04251', 'CL04305', 'CL04306', 'CL04358', 'CL04462',
-    'CL04562', 'CL04563', 'CL04579', 'CL04652', 'CL04660', 'CL04696', 'CL04701', 'CL04702',
-    'CL04703', 'CL04720', 'CL04721', 'CL04724', 'CL04737', 'CL04738', 'CL04739', 'CL04740',
-    'CL04742', 'CL04743', 'CL04744', 'CL04748', 'CL04753', 'CL04788', 'CL04793', 'CL04804',
-    'CL04807', 'CL04808', 'CL04813', 'CL04814', 'CL04815', 'CL04817', 'CL04821', 'CL04822',
-    'CL04824', 'CL04826', 'CL06206', 'CO0420', 'CO0425', 'CO0515', 'CO0629', 'CO0657',
-    'CO0688', 'CO0701', 'CO0704', 'CO0712', 'CO0729', 'CO0730', 'CO0731', 'CO0732',
-    'CO0770', 'CO0771', 'CO0772', 'CO0773', 'CO0779', 'CO0826', 'CO0867', 'CO0929',
-    'CO1053', 'PI01068', 'PI01335', 'PI01516', 'PI01861', 'PI01866', 'PI01896', 'PU01821T',
-    'PU02063T', 'PU02144T', 'PU02164', 'PU02205', 'PU02213', 'BR06271T', 'BR06480T', 'BR06653T',
-    'CL04729', 'CL04731', 'CO1030', 'AN03632', 'CL04811', 'AN01079', 'AN0586', 'BR01768',
-    'BR05764T', 'BR05800T', 'BR05891', 'BR05892T', 'BR0830', 'BR1354', 'PI01008', 'BR01836',
-    'BR0481Q', 'BR0482Z', 'BR0491BB', 'BR0491BC', 'BR0491Q', 'BR0492AXC', 'BR06979', 'BR07065',
-    'PU01052', 'CO0567', 'CO1006', 'BR05597T', 'BR06555T', 'BR06615T', 'BR06648T', 'BR06932',
-    'AN01126', 'AN01133', 'AN01134', 'AN01209', 'BR01790', 'BR01793', 'BR01797', 'BR01802',
-    'BR01803', 'BR01808', 'BR01809', 'BR01810', 'BR01818', 'BR01978T', 'BR04831T', 'BR05313T',
-    'PU01044', 'PU01067', 'PU01071T', 'BR07063', 'CL04697', 'CL04819', 'CL04825', 'PI01302',
-    'PI01327', 'PI01373', 'PI01374', 'PI01497', 'PI01498', 'PI01499', 'PI01500', 'PI01501',
-    'PI01860', 'PI01881', 'PI01883', 'PI01888', 'PU02208', 'BR06630T', 'CO0740C', 'CO0740J',
-    'CO0740R', 'CO0741F', 'CO0819T', 'CO0869', 'CO0890', 'CO0891', 'CO1068', 'CO0785G',
-    'PI01005', 'AN03614', 'AN03615', 'AN03631', 'BR06037', 'BR06534T', 'CL04614T', 'PI01872',
-    'PI01873', 'PU02074T', 'PU02163', 'PU02171T', 'BR06983', 'CL04765', 'CL04766', 'CL04767',
-    'CL04768', 'BR07012', 'MOD020', 'PU01400T', 'MOD021', 'MOD022', 'MOD023', 'BR05344T',
-    'MOD024', 'BR05567T', 'BR05657T', 'BR05906T', 'BR06527T', 'BR06942', 'BR05384T', 'AN03357',
-    'AN03364', 'BR05233T', 'BR05957T', 'BR05960T', 'BR05963T', 'BR05964T', 'BR06019T', 'BR06567T',
-    'BR06568T', 'BR06569T', 'BR06570T', 'BR06572T', 'BR06574T', 'BR06619T', 'CL04117', 'CL04118',
-    'CL04119', 'CL04341', 'CL04636', 'BR06091T', 'PI01503', 'PU01913T', 'PU02083T', 'PU02084T',
-    'PU02085T', 'PU02086T', 'PU02093T', 'PU02095T', 'PU02148', 'PU02151T', 'AL02772', 'AN03354',
-    'AN03591', 'AN03592', 'AN03649', 'AN03675', 'AN03680', 'BR06134T', 'BR06571T', 'BR06573T',
-    'BR06872T', 'BR06873T', 'BR06909', 'BR06910', 'BR06911', 'BR06912', 'BR06913', 'BR06914',
-    'BR06997', 'BR07015', 'BR07016', 'BR07017', 'BR07018', 'BR07020', 'BR07021', 'BR07022',
-    'BR07046', 'BR07047', 'CL04779', 'CL04633', 'CL04634', 'CL04635', 'CL04663', 'CL04711',
-    'CL04717', 'CL04732', 'CL04733', 'CL04734', 'CL04760', 'CL04764', 'CL04773', 'CL04778',
-    'CL04780', 'CL04787', 'MOD576', 'PI01502', 'PU02081T', 'PU02082T', 'PU02091T', 'PU02092T',
-    'PU02094T', 'PU02145T', 'PU02146T', 'PU02147T', 'PU02149T', 'PU02150T', 'PU02152T', 'PU02165',
-    'PU02166', 'PU02167', 'PU02168', 'PU02169', 'PU02170', 'PU02187', 'PU02188', 'PU02189',
-    'PU02190', 'PU02191', 'PU02192', 'PU02199', 'PU02200', 'PU02201', 'PU02202', 'PU02203',
-    'PU02204', 'CL04618', 'PU02111T', 'PU02112T', 'PU02113T', 'PU02114T', 'BR05873', 'BR05874T',
-    'AN03630', 'CL04745T', 'CL04820', 'PU02182T', 'PU02206', 'BR01811', 'BR0643H', 'BR0960B',
-    'CO1076', 'AN01044', 'AN0292AA', 'AN0292R', 'AN0815', 'AL02760', 'AN01990', 'BR04864T',
-    'BR05342T', 'CL00821', 'CL00829', 'CL03782', 'CL04741', 'PI01023', 'BR04823T', 'PU01722T',
-    'CO0742', 'CO1021', 'AN02905', 'PI01060', 'PI01061', 'PG0107', 'BR06850T', 'CL04295',
-    'CO01284', 'CO01285', 'CO01454', 'AN03692', 'BR06542T', 'BR06558T', 'BR06626T', 'BR06927',
-    'CL04683', 'BR06677T', 'BR01769', 'CL00127', 'CL00137', 'BR05569T', 'BR05926T', 'BR06575T',
-    'BR06576T', 'BR06587T', 'BR06610T', 'CL03814', 'CL04786', 'CL04799', 'CL04810', 'BR06561T',
-    'PU02179', 'BR07007T', 'CL04705', 'PI01891', 'PU02176', 'AN03570', 'AN03653', 'AN03654',
-    'AN03666', 'AN03690', 'BR06674T', 'BR06846T', 'BR06867T', 'BR06892', 'BR06893T', 'BR06898',
-    'BR06936T', 'BR07013', 'BR07052', 'BR06980', 'BR07040', 'BR1525', 'AN03384', 'AN03385',
-    'AN03636', 'AN03676', 'BR06459T', 'BR06976', 'AN0401I', 'CL04261', 'CO0342BD', 'CO0421',
-    'CO0581X', 'CO0582AC', 'CO0599AA', 'CO0599AB', 'CO0599S', 'CO0650E', 'CO0650F', 'CO0913',
-    'BR01898', 'BR03976T', 'BR05690T', 'BR06553T', 'BR06966', 'CL04730', 'BR05168T', 'BR05237T',
-    'AN03251', 'AN03648', 'AN03678', 'BR04987T', 'BR05385T', 'BR07008', 'BR07053', 'BR06679T',
-    'BR06680T', 'BR06682T', 'BR06685T', 'BR06686T', 'BR06687T', 'BR06688T', 'BR06689T', 'BR06690T',
-    'BR06694T', 'BR06695T', 'BR06696T', 'BR06697T', 'BR06700T', 'BR06701T', 'BR06702T', 'BR06703T',
-    'BR06704T', 'BR06705T', 'BR06706T', 'BR06710T', 'BR06715T', 'BR06718T', 'BR06720T', 'BR06721T',
-    'BR06722T', 'BR06723T', 'BR06724T', 'BR06727T', 'BR06728T', 'BR06729T', 'BR06730T', 'BR06731T',
-    'BR06732T', 'BR06733T', 'BR06741T', 'BR06742T', 'BR06744T', 'BR06747T', 'BR06748T', 'BR06749T',
-    'BR06750T', 'BR06753T', 'BR06754T', 'BR06755T', 'BR06756T', 'BR06757T', 'BR06758T', 'BR06759T',
-    'BR06765T', 'BR06767T', 'BR06768T', 'BR06770T', 'BR06773T', 'BR06774T', 'BR06775T', 'BR06776T',
-    'BR06779T', 'BR06780T', 'BR06781T', 'BR06783T', 'BR06784T', 'BR06785T', 'BR06794T', 'BR06796T',
-    'BR06798T', 'BR06799T', 'BR06800T', 'BR06801T', 'BR06802T', 'BR06803T', 'BR06806T', 'BR06807T',
-    'BR06808T', 'BR06809T', 'BR06812T', 'BR06813T', 'BR06814T', 'BR06815T', 'BR06816T', 'BR06817T',
-    'BR06818T', 'BR06820T', 'BR06822T', 'BR06824T', 'BR06826T', 'BR06827T', 'BR06829T', 'BR06832T',
-    'BR06833T', 'BR06834T', 'BR06835T', 'BR06838T', 'BR06839T', 'BR06840T', 'BR06841T', 'BR06842T',
-    'BR06843T', 'BR06844T', 'BR06845T', 'PI01521', 'PI01523', 'PI01525', 'PI01527', 'PI01528',
-    'PI01529', 'PI01530', 'PI01533', 'PI01534', 'PI01535', 'PI01536', 'PI01539', 'PI01540',
-    'PI01541', 'PI01542', 'PI01543', 'PI01544', 'PI01545', 'PI01547', 'PI01549', 'PI01550',
-    'PI01553', 'PI01555', 'PI01559', 'PI01562', 'PI01567', 'PI01584', 'PI01585', 'PI01586',
-    'PI01587', 'PI01590', 'PI01591', 'PI01592', 'PI01593', 'PI01594', 'PI01595', 'PI01596',
-    'PI01605', 'PI01625', 'PI01629', 'PI01631', 'PI01633', 'PI01635', 'PI01637', 'PI01638',
-    'PI01639', 'PI01640', 'PI01643', 'PI01644', 'PI01645', 'PI01646', 'PI01649', 'PI01650',
-    'PI01651', 'PI01652', 'PI01653', 'PI01654', 'PI01655', 'PI01657', 'PI01659', 'PI01660',
-    'PI01661', 'PI01662', 'PI01663', 'PI01664', 'PI01665', 'PI01666', 'PI01669', 'PI01670',
-    'PI01671', 'PI01672', 'PI01675', 'PI01676', 'PI01677', 'PI01678', 'PI01679', 'PI01680',
-    'PI01681', 'PI01685', 'PI01688', 'PI01689', 'PI01691', 'PI01692', 'PI01694', 'PI01697',
-    'PI01698', 'PI01699', 'PI01700', 'PI01703', 'PI01704', 'PI01705', 'PI01706', 'PI01707',
-    'PI01708', 'PI01709', 'PI01713', 'PI01714', 'PI01715', 'PI01717', 'PI01720', 'PI01723',
-    'PI01724', 'PI01725', 'PI01726', 'PI01729', 'PI01730', 'PI01731', 'PI01732', 'PI01733',
-    'PI01734', 'PI01735', 'PI01737', 'PI01740', 'PI01743', 'PI01744', 'PI01746', 'PI01749',
-    'PI01750', 'PI01751', 'PI01752', 'PI01755', 'PI01756', 'PI01757', 'PI01758', 'PI01759',
-    'PI01761', 'PI01765', 'PI01766', 'PI01775', 'PI01780', 'PI01785', 'PI01789', 'PI01792',
-    'PI01793', 'PI01794', 'PI01795', 'PI01798', 'PI01799', 'PI01800', 'PI01801', 'PI01804',
-    'PI01812', 'PI01813', 'PI01815', 'PI01818', 'PI01819', 'PI01820', 'PI01821', 'PI01822',
-    'PI01823', 'PI01824', 'PI01827', 'PI01828', 'PI01829', 'PI01830', 'PI01833', 'PI01834',
-    'PI01835', 'PI01836', 'PI01837', 'PI01838', 'PI01839', 'PI01847', 'PI01858', 'BR04926T',
-    'BR04927T', 'BR05001T', 'BR05026T', 'BR05027T', 'BR05098T', 'BR05837T', 'BR06861T', 'PI01513',
-    'PI01517', 'BR06641T', 'BR06644T', 'BR07068', 'PI01880', 'PI01899', 'AC00058', 'CL04308',
-    'CL04320', 'CL04342', 'CL04831', 'PU01829T', 'BR06924', 'BR06944T',
-]
-# ============================================================
+# ------------------------------------------------------------
+# Configuracoes (todas via .env)
+# ------------------------------------------------------------
+# Capta (SQL Server)
+CAPTA_SERVER = os.getenv('CAPTA_DB_SERVER')
+CAPTA_DB = os.getenv('CAPTA_DB_DATABASE')
+CAPTA_USER = os.getenv('CAPTA_DB_USERNAME')
+CAPTA_PASS = os.getenv('CAPTA_DB_PASSWORD')
+
+# Supabase (Postgres) - string de conexao completa
+SUPABASE_URL = os.getenv('SUPABASE_DB_URL')
+
+# FTP
+FTP_HOST = os.getenv('FTP_HOST')
+FTP_USER = os.getenv('FTP_USERNAME')
+FTP_PASS = os.getenv('FTP_PASSWORD')
+# Pasta de destino das fotos no FTP (relativa a raiz da conta FTP).
+# A conta datasets@ tem raiz em wp-content/uploads/datasets, entao para chegar
+# em wp-content/uploads/fotos usamos '../fotos'.
+FTP_FOTOS_DIR = os.getenv('FTP_FOTOS_DIR', '../fotos')
+
+# Pasta local temporaria onde as fotos sao salvas antes do upload
+LOCAL_FOTOS_DIR = os.getenv('LOCAL_FOTOS_DIR', 'fotos_temp')
 
 
-def conn_pymssql():
-    # Mesmos parametros usados em funcoes_comuns.py
-    server = os.getenv('CAPTA_DB_SERVER')
-    database = os.getenv('CAPTA_DB_DATABASE')
-    username = os.getenv('CAPTA_DB_USERNAME')
-    password = os.getenv('CAPTA_DB_PASSWORD')
-    return pymssql.connect(server, username, password, database)
+# ------------------------------------------------------------
+# Conexoes
+# ------------------------------------------------------------
+def conn_capta():
+    return pymssql.connect(CAPTA_SERVER, CAPTA_USER, CAPTA_PASS, CAPTA_DB,
+                           login_timeout=15)
 
 
-# A coluna figjpgs e do tipo TEXT (legado), que nao converte direto para
-# VARBINARY - por isso a conversao em dois passos: TEXT -> VARCHAR -> VARBINARY.
-SQL_FOTO = """
+def conn_supabase():
+    return psycopg2.connect(SUPABASE_URL)
+
+
+# A coluna figjpgs e do tipo TEXT (legado); a conversao em dois passos
+# (TEXT -> VARCHAR -> VARBINARY) garante os bytes crus do JPEG.
+SQL_FOTO_CAPTA = """
 SELECT CAST(CAST(figjpgs AS VARCHAR(MAX)) AS VARBINARY(MAX)) AS foto
 FROM sljpro WITH(NOLOCK)
 WHERE RTRIM(cpros) = %s
 """
 
 
-def pasta_destino():
-    """Acha a Area de Trabalho (normal ou OneDrive) e cria a subpasta."""
-    candidatos = [
-        os.path.join(os.path.expanduser('~'), 'Desktop'),
-        os.path.join(os.path.expanduser('~'), 'OneDrive - Jack Vartanian', 'Desktop'),
-        os.path.join(os.path.expanduser('~'), 'OneDrive', 'Desktop'),
-        os.path.join(os.path.expanduser('~'), 'Área de Trabalho'),
-    ]
-    for desktop in candidatos:
-        if os.path.isdir(desktop):
-            pasta = os.path.join(desktop, 'novas_fotos_capta_dash')
-            os.makedirs(pasta, exist_ok=True)
-            return pasta
-    raise RuntimeError('Area de Trabalho nao encontrada. Ajuste pasta_destino().')
+# ------------------------------------------------------------
+# Passos
+# ------------------------------------------------------------
+def buscar_fila(sku_unico=None):
+    """Retorna a lista de SKUs a processar."""
+    if sku_unico:
+        return [sku_unico.strip().upper()]
+
+    conn = conn_supabase()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT cod_prod
+            FROM public.produtos
+            WHERE tem_imagem_dash = false
+              AND ignorar_imagem = false
+              AND tem_imagem_capta = true
+            ORDER BY cod_prod
+        """)
+        skus = [r[0].strip().upper() for r in cur.fetchall()]
+    finally:
+        conn.close()
+    return skus
 
 
-def main():
-    pasta = pasta_destino()
-    print(f'Salvando fotos em: {pasta}')
+def baixar_fotos(skus, pasta):
+    """Baixa do Capta. Retorna (encontradas, sem_imagem)."""
+    encontradas, sem_imagem = [], []
 
-    # remove duplicados preservando a ordem
-    skus = list(dict.fromkeys(s.strip().upper() for s in SKUS))
-    print(f'{len(skus)} SKUs para processar\n')
-
-    conn = conn_pymssql()
-    ok, sem_foto, nao_achou = [], [], []
-
+    conn = conn_capta()
     try:
         cur = conn.cursor()
         for sku in skus:
-            cur.execute(SQL_FOTO, (sku,))
+            cur.execute(SQL_FOTO_CAPTA, (sku,))
             linha = cur.fetchone()
+            foto = linha[0] if linha else None
 
-            if linha is None:
-                print(f'[NAO ENCONTRADO] {sku}')
-                nao_achou.append(sku)
-                continue
-
-            foto = linha[0]
             if not foto:
-                print(f'[SEM FOTO]       {sku}')
-                sem_foto.append(sku)
+                print(f'[SEM IMAGEM NO CAPTA] {sku}')
+                sem_imagem.append(sku)
                 continue
 
             caminho = os.path.join(pasta, f'{sku}.JPG')
             with open(caminho, 'wb') as f:
                 f.write(foto)
-            print(f'[OK]             {sku}.JPG ({len(foto)} bytes)')
-            ok.append(sku)
+            print(f'[BAIXADA] {sku}.JPG ({len(foto)} bytes)')
+            encontradas.append(sku)
     finally:
         conn.close()
 
-    print('\n' + '=' * 50)
-    print(f'Salvas: {len(ok)} | Sem foto no banco: {len(sem_foto)} | Nao encontrados: {len(nao_achou)}')
-    if sem_foto:
-        print('Sem foto:', ', '.join(sem_foto))
-    if nao_achou:
-        print('Nao encontrados:', ', '.join(nao_achou))
+    return encontradas, sem_imagem
+
+
+def marcar_sem_imagem(skus):
+    """Marca tem_imagem_capta = false para os SKUs sem imagem no Capta."""
+    if not skus:
+        return
+    conn = conn_supabase()
+    try:
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE public.produtos
+            SET tem_imagem_capta = false
+            WHERE cod_prod = ANY(%s)
+        """, (skus,))
+        conn.commit()
+        print(f'{cur.rowcount} produto(s) marcados como tem_imagem_capta=false.')
+    finally:
+        conn.close()
+
+
+def enviar_e_limpar(skus, pasta):
+    """Sobe cada foto para o FTP e apaga o arquivo local em seguida."""
+    if not skus:
+        return 0
+
+    ftp = ftplib.FTP(FTP_HOST, FTP_USER, FTP_PASS)
+    ftp.encoding = 'utf-8'
+    ftp.cwd(FTP_FOTOS_DIR)  # entra na pasta de fotos
+
+    enviadas = 0
+    try:
+        for sku in skus:
+            caminho = os.path.join(pasta, f'{sku}.JPG')
+            if not os.path.exists(caminho):
+                continue
+            with open(caminho, 'rb') as f:
+                ftp.storbinary(f'STOR {sku}.JPG', f)
+            os.remove(caminho)  # apaga local apos enviar
+            enviadas += 1
+            print(f'[ENVIADA + LIMPA] {sku}.JPG')
+    finally:
+        ftp.quit()
+
+    return enviadas
+
+
+def main():
+    sku_unico = sys.argv[1] if len(sys.argv) > 1 else None
+
+    # cria a pasta local se nao existir (roda so na primeira vez)
+    os.makedirs(LOCAL_FOTOS_DIR, exist_ok=True)
+
+    print('=' * 55)
+    print('SINCRONIZACAO DE FOTOS - Capta -> FTP')
+    print('=' * 55)
+
+    skus = buscar_fila(sku_unico)
+    print(f'{len(skus)} produto(s) na fila.\n')
+    if not skus:
+        print('Nada a fazer.')
+        return
+
+    encontradas, sem_imagem = baixar_fotos(skus, LOCAL_FOTOS_DIR)
+
+    print('-' * 55)
+    marcar_sem_imagem(sem_imagem)
+
+    print('-' * 55)
+    enviadas = enviar_e_limpar(encontradas, LOCAL_FOTOS_DIR)
+
+    print('=' * 55)
+    print(f'Fila: {len(skus)} | Baixadas do Capta: {len(encontradas)} | '
+          f'Enviadas ao FTP: {enviadas} | Sem imagem no Capta: {len(sem_imagem)}')
+    print('=' * 55)
 
 
 if __name__ == '__main__':
