@@ -61,12 +61,23 @@ LOCAL_FOTOS_DIR = os.getenv('LOCAL_FOTOS_DIR', 'fotos_temp')
 # Conexoes
 # ------------------------------------------------------------
 def conn_capta():
-    return pymssql.connect(CAPTA_SERVER, CAPTA_USER, CAPTA_PASS, CAPTA_DB,
-                           login_timeout=15)
+    try:
+        return pymssql.connect(CAPTA_SERVER, CAPTA_USER, CAPTA_PASS, CAPTA_DB,
+                               login_timeout=15)
+    except Exception as e:
+        print(f'ERRO ao conectar no Capta ({CAPTA_SERVER}): {e}')
+        raise
 
 
 def conn_supabase():
-    return psycopg2.connect(SUPABASE_URL)
+    if not SUPABASE_URL:
+        raise SystemExit('ERRO: SUPABASE_DB_URL nao definida no .env.')
+    try:
+        return psycopg2.connect(SUPABASE_URL, connect_timeout=15)
+    except Exception as e:
+        print(f'ERRO ao conectar no Supabase: {e}')
+        print('Verifique a SUPABASE_DB_URL no .env (senha, host, IPv4/pooler).')
+        raise
 
 
 # A coluna figjpgs e do tipo TEXT (legado); a conversao em dois passos
@@ -185,7 +196,11 @@ def main():
     print('SINCRONIZACAO DE FOTOS - Capta -> FTP')
     print('=' * 55)
 
-    skus = buscar_fila(sku_unico)
+    try:
+        skus = buscar_fila(sku_unico)
+    except Exception:
+        print('Abortado: nao foi possivel obter a fila do Supabase.')
+        sys.exit(1)
     print(f'{len(skus)} produto(s) na fila.\n')
     if not skus:
         print('Nada a fazer.')
